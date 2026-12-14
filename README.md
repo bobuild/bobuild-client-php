@@ -17,4 +17,9 @@ use Bobuild\Client;
 $client = Client::create('yourapp.bobuild.com', 'your-api-token');
 
 $customers = $client->getList('/customers');
+
+// One page at a time. The next URL is used as the server returned it.
+$page = $client->getPage('/customers');
+// $page->items, $page->next
+// A 429 is returned on $page, with $page->retryAfter, instead of thrown.
 ```

@@ -13,10 +13,13 @@ class Client
     public bool $useTls = true;
     public float $timeout = 10.0;
 
-    public function __construct(string $domain, string $apiKey)
+    private readonly HttpClient $http;
+
+    public function __construct(string $domain, string $apiKey, ?HttpClient $http = null)
     {
         $this->domain = $domain;
         $this->apiKey = $apiKey;
+        $this->http = $http ?? new CurlHttp();
     }
 
     public static function create(string $domain, string $apiKey): self
@@ -29,13 +32,65 @@ class Client
      */
     public function get(string $endpoint): array
     {
-        [$data] = $this->requestGet($this->makeURL($endpoint));
+        $response = $this->send('GET', $this->makeURL($endpoint));
+        if ($response['status'] !== 200) {
+            throw new ApiException(
+                sprintf('API call failed with status: %d', $response['status']),
+                $response['status'],
+                $this->retryAfter($response['headers'])
+            );
+        }
+
+        $data = json_decode($response['body'], true);
+        if (!is_array($data)) {
+            throw new ApiException('error parsing JSON response: ' . json_last_error_msg());
+        }
 
         return $data;
     }
 
     /**
-     * Fetches all pages of a list endpoint, following Link rel="next".
+     * One page of a list. An absolute URL is requested as given.
+     * A 429 is returned with Retry-After instead of thrown.
+     */
+    public function getPage(string $endpoint): ListPage
+    {
+        $url = $this->requestURL($endpoint);
+        $response = $this->send('GET', $url);
+        $retry = $this->retryAfter($response['headers']);
+        if ($response['status'] === 429) {
+            return new ListPage(429, [], null, $retry ?? 30, 'Rate limited.', $url);
+        }
+
+        $data = json_decode($response['body'], true);
+        if ($response['status'] !== 200) {
+            $message = is_array($data) && isset($data['error']) && is_string($data['error'])
+                ? $data['error']
+                : 'HTTP ' . $response['status'];
+
+            return new ListPage($response['status'], [], null, null, $message, $url);
+        }
+
+        if (!is_array($data) || !isset($data['items']) || !is_array($data['items'])) {
+            return new ListPage($response['status'], [], null, null, 'The endpoint did not return a list.', $url);
+        }
+
+        $items = [];
+        foreach ($data['items'] as $item) {
+            if (!is_array($item)) {
+                return new ListPage($response['status'], [], null, null, 'error parsing JSON response: list item is not an object', $url);
+            }
+            $items[] = $item;
+        }
+
+        return new ListPage($response['status'], $items, $this->nextFrom($url, $data, $response['headers']), null, '', $url);
+    }
+
+    /**
+     * Fetches all pages of a list endpoint.
+     *
+     * The next page is the JSON `_links.next.href` when the body has one,
+     * otherwise the HTTP Link rel="next".
      *
      * @return list<array<string, mixed>>
      */
@@ -45,15 +100,18 @@ class Client
         $items = [];
 
         while ($requestURL !== '') {
-            [$data, $linkHeader] = $this->requestGet($requestURL);
-            foreach ($data['items'] ?? [] as $item) {
-                if (!is_array($item)) {
-                    throw new ApiException('error parsing JSON response: list item is not an object');
-                }
+            $page = $this->getPage($requestURL);
+            if ($page->status !== 200 || $page->error !== '') {
+                $message = $page->status !== 200
+                    ? sprintf('API call failed with status: %d', $page->status)
+                    : $page->error;
+                throw new ApiException($message, $page->status, $page->retryAfter);
+            }
+            foreach ($page->items as $item) {
                 $items[] = $item;
             }
 
-            $requestURL = $this->nextLinkURL($requestURL, $linkHeader);
+            $requestURL = $page->next ?? '';
         }
 
         return $items;
@@ -102,51 +160,6 @@ class Client
     }
 
     /**
-     * @return array{0: array<string, mixed>, 1: string}
-     */
-    private function requestGet(string $requestURL): array
-    {
-        $ch = curl_init($requestURL);
-        if ($ch === false) {
-            throw new ApiException('error creating HTTP request');
-        }
-
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => [
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-            CURLOPT_TIMEOUT => (int) ceil($this->timeout),
-            CURLOPT_HEADER => true,
-        ]);
-
-        $raw = curl_exec($ch);
-        if ($raw === false) {
-            $error = curl_error($ch);
-            curl_close($ch);
-            throw new ApiException('error making GET request: ' . $error);
-        }
-
-        $statusCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $headerSize = (int) curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-        curl_close($ch);
-
-        $headerBlock = substr($raw, 0, $headerSize);
-        $body = substr($raw, $headerSize);
-
-        if ($statusCode !== 200) {
-            throw new ApiException(sprintf('API call failed with status: %d', $statusCode));
-        }
-
-        $data = json_decode($body, true);
-        if (!is_array($data)) {
-            throw new ApiException('error parsing JSON response: ' . json_last_error_msg());
-        }
-
-        return [$data, $this->extractLinkHeader($headerBlock)];
-    }
-
-    /**
      * @param array<string, mixed>|object $payload
      * @return array<string, mixed>
      */
@@ -157,37 +170,16 @@ class Client
             throw new ApiException('failed to marshal payload: ' . json_last_error_msg());
         }
 
-        $ch = curl_init($this->makeURL($endpoint));
-        if ($ch === false) {
-            throw new ApiException('failed to create HTTP request');
+        $response = $this->send($method, $this->makeURL($endpoint), $jsonData);
+        if ($response['status'] !== 200) {
+            throw new ApiException(
+                sprintf('API call failed with status: %d %s', $response['status'], $response['body']),
+                $response['status'],
+                $this->retryAfter($response['headers'])
+            );
         }
 
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CUSTOMREQUEST => $method,
-            CURLOPT_POSTFIELDS => $jsonData,
-            CURLOPT_HTTPHEADER => [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $this->apiKey,
-            ],
-            CURLOPT_TIMEOUT => (int) ceil($this->timeout),
-        ]);
-
-        $body = curl_exec($ch);
-        if ($body === false) {
-            $error = curl_error($ch);
-            curl_close($ch);
-            throw new ApiException('failed to send HTTP request: ' . $error);
-        }
-
-        $statusCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
-
-        if ($statusCode !== 200) {
-            throw new ApiException(sprintf('API call failed with status: %d %s', $statusCode, $body));
-        }
-
-        $data = json_decode($body, true);
+        $data = json_decode($response['body'], true);
         if (!is_array($data)) {
             throw new ApiException('error parsing JSON response: ' . json_last_error_msg());
         }
@@ -195,16 +187,69 @@ class Client
         return $data;
     }
 
-    private function extractLinkHeader(string $headerBlock): string
+    /**
+     * @return array{status:int, body:string, headers:array<string, string>}
+     */
+    private function send(string $method, string $url, ?string $body = null): array
     {
-        $links = [];
-        foreach (preg_split("/\r\n|\n|\r/", $headerBlock) ?: [] as $line) {
-            if (stripos($line, 'Link:') === 0) {
-                $links[] = trim(substr($line, 5));
-            }
+        $headers = [
+            'Authorization' => 'Bearer ' . $this->apiKey,
+            'Accept' => 'application/json',
+        ];
+        if ($body !== null) {
+            $headers['Content-Type'] = 'application/json';
         }
 
-        return implode(', ', $links);
+        return $this->http->send($method, $url, $headers, $body, $this->timeout);
+    }
+
+    private function requestURL(string $endpoint): string
+    {
+        if (preg_match('#^https?://#i', $endpoint)) {
+            return $endpoint;
+        }
+
+        return $this->makeURL($endpoint);
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     * @param array<string, string> $headers
+     */
+    private function nextFrom(string $currentURL, array $data, array $headers): ?string
+    {
+        $href = '';
+        if (isset($data['_links']['next']['href']) && is_string($data['_links']['next']['href'])) {
+            $href = $data['_links']['next']['href'];
+        }
+        if ($href === '') {
+            $href = $this->parseLinkRel($headers['link'] ?? '', 'next');
+        }
+        if ($href === '') {
+            return null;
+        }
+
+        return $this->resolveURL($currentURL, $href);
+    }
+
+    /**
+     * @param array<string, string> $headers
+     */
+    private function retryAfter(array $headers): ?int
+    {
+        $raw = trim($headers['retry-after'] ?? '');
+        if ($raw === '') {
+            return null;
+        }
+        if (is_numeric($raw)) {
+            return max(0, (int) $raw);
+        }
+        $stamp = strtotime($raw);
+        if ($stamp === false) {
+            return null;
+        }
+
+        return max(0, $stamp - time());
     }
 
     /**

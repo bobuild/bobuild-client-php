@@ -8,4 +8,11 @@ use RuntimeException;
 
 class ApiException extends RuntimeException
 {
+    public function __construct(
+        string $message,
+        public readonly int $status = 0,
+        public readonly ?int $retryAfter = null,
+    ) {
+        parent::__construct($message);
+    }
 }
